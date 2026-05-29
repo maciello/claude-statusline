@@ -19,7 +19,7 @@ without making you parse clock digits or do mental math.
 | Field | Meaning |
 |---|---|
 | `the-harvester-v3/src/...` | repo root + subpath (just the project, not the whole `$HOME` path) |
-| ` main` | git branch — **green** glyph on `main`/`master`, **orange** glyph + name on any other branch (so worktrees/feature branches stand out) |
+| ` main` | git branch — **green** glyph on `main`/`master`, **orange** glyph + name on any other branch (so worktrees/feature branches stand out); in a detached HEAD it shows the orange glyph + the short commit hash |
 | `Opus 4.8` | model, colored by family — **Opus** purple, **Sonnet** cyan, **Haiku** green |
 | `ctx:35% 70k` | context **used** %, and the live token count |
 | `5h:45% █▄█ -10%` | 5-hour rate-limit window |
@@ -38,7 +38,7 @@ shown value                   = projected − 100
 
 - `+12%` → at this burn rate you'll finish the window **12% over** the cap (i.e. you'll run out early)
 - `-65%` → you'll finish **65% under** — lots of headroom
-- a low raw % burned early still flags red, because the *rate* is what runs you out
+- once a window is **at least ~5% elapsed**, a low raw % burned still flags red if the *rate* projects you over the cap
 
 Color encodes how far off pace you are:
 
@@ -53,19 +53,24 @@ Color encodes how far off pace you are:
 The `█▄█` is a vertical gauge that **fills up as the window elapses** (empty at the
 start, full at reset), framed in grey so you can see how far it can still rise.
 
+In the **very first ~5%** of a window (the first ~15 min of the 5h window, ~8.4 h
+of the 7d window) there isn't enough elapsed time to project a meaningful pace, so
+the deviation is **omitted** and the field stays neutral — e.g. `5h:3% █▁█`. The
+deviation is likewise absent if the window's reset time isn't available yet.
+
 ### Context poisoning
 
 `ctx` is colored by the **worse** of percent-used or absolute tokens — so a fat
 context flags even at a low % on a 1M-token window:
 
 - `>= 160k tokens` or `>= 80%` → red
-- `>= 90k tokens` or `>= 60%` → yellow
+- `>= 90k tokens` or `>= 60%` → gold *(same color as the cost field — 256-color 220)*
 
 ## Install
 
-Needs **bash**, **jq**, **awk**, and coreutils **`date`**. For the prettiest
-result use a **UTF-8 locale** (for the gauge blocks) and a **Nerd/Powerline
-font** (for the ` ` branch glyph — otherwise it renders as a box).
+Needs **bash**, **jq**, **awk**, and coreutils **`date`**/**`mktemp`**. For the
+prettiest result use a **UTF-8 locale** (`LC_CTYPE`, for the gauge blocks) and a
+**Nerd/Powerline font** (for the ` ` branch glyph — otherwise it renders as a box).
 
 ```bash
 git clone https://github.com/<you>/claude-statusline.git
@@ -82,8 +87,12 @@ chmod +x claude-statusline.sh
 ```
 
 Install copies the script to `${CLAUDE_CONFIG_DIR:-~/.claude}/statusline-command.sh`
-and sets the `statusLine` entry in your `settings.json` (backing the old one up to
-`settings.json.bak.<timestamp>` first). It takes effect on the next UI refresh.
+and sets the `statusLine` entry in your `settings.json`. The current `settings.json`
+is always backed up to `settings.json.bak.<timestamp>` first; if it doesn't exist
+yet it's created (as an empty `{}`). It takes effect on the next UI refresh.
+
+Other commands: `./claude-statusline.sh --help` for usage, `--version` to print
+the version.
 
 ## Uninstall
 

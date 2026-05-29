@@ -16,8 +16,9 @@
 #     pace deviation: "+12%" = projected 12% OVER the cap, "-65%" = 65% under.
 #     Color: >=+30 red | +10..30 orange | +-10 none | -10..-60 green | <=-60 rainbow
 #
-# Requirements: bash, jq, awk, coreutils `date`. A Nerd/Powerline font for the
-# branch glyph, and a UTF-8 locale for the gauge blocks. git is optional.
+# Requirements: bash, jq, awk, coreutils `date`/`mktemp`. A Nerd/Powerline font
+# for the branch glyph, and a UTF-8 locale (LC_CTYPE) for the gauge blocks.
+# git is optional (degrades gracefully).
 
 VERSION="1.0.0"
 INSTALL_NAME="statusline-command.sh"
@@ -130,6 +131,7 @@ render() {
   # separator (some locales use ',' which breaks printf %f).
   export LC_NUMERIC=C
   need jq
+  need awk
 
   local input now
   input=$(cat)
@@ -137,7 +139,7 @@ render() {
 
   # --- project root (+ subpath) ---
   local cwd repo_root proj_name rel display_cwd
-  cwd=$(printf '%s' "$input" | jq -r '.cwd // .workspace.current_dir // ""')
+  cwd=$(printf '%s' "$input" | jq -r '.cwd // .workspace.current_dir // ""' 2>/dev/null)
   repo_root=$(GIT_OPTIONAL_LOCKS=0 git -C "$cwd" rev-parse --show-toplevel 2>/dev/null)
   if [ -n "$repo_root" ]; then
     proj_name=$(basename "$repo_root")
@@ -164,11 +166,13 @@ render() {
   fi
 
   # --- model (color by family: Opus purple, Sonnet cyan, Haiku green) ---
-  local model model_str
-  model=$(printf '%s' "$input" | jq -r '.model.display_name // ""')
+  # lowercase via tr (not ${var,,}) so this works on bash 3.2 (stock macOS)
+  local model model_lc model_str
+  model=$(printf '%s' "$input" | jq -r '.model.display_name // ""' 2>/dev/null)
   model_str=""
   if [ -n "$model" ]; then
-    case "${model,,}" in
+    model_lc=$(printf '%s' "$model" | tr '[:upper:]' '[:lower:]')
+    case "$model_lc" in
       *opus*)   model_str=$'\033[38;5;135m'"${model}${RST}" ;;   # purple
       *sonnet*) model_str=$'\033[38;5;45m'"${model}${RST}"  ;;   # cyan
       *haiku*)  model_str=$'\033[38;5;78m'"${model}${RST}"  ;;   # green
@@ -176,9 +180,9 @@ render() {
     esac
   fi
 
-  # --- session cost (always yellow) ---
+  # --- session cost (always gold) ---
   local cost cost_str
-  cost=$(printf '%s' "$input" | jq -r '.cost.total_cost_usd // empty')
+  cost=$(printf '%s' "$input" | jq -r '.cost.total_cost_usd // empty' 2>/dev/null)
   cost_str=""
   [ -n "$cost" ] && cost_str="${YLW}$(printf '$%.2f' "$cost")${RST}"
 
@@ -187,9 +191,9 @@ render() {
   # poisons the model even at low % on a 1M window, so tokens floor the severity.
   #   tokens >=160k or used >=80% -> red | tokens >=90k or used >=60% -> yellow
   local ctx_used in_tok out_tok tokens ctx_str used_fmt tok_lbl ctx_col
-  ctx_used=$(printf '%s' "$input" | jq -r '.context_window.used_percentage // empty')
-  in_tok=$(printf '%s' "$input" | jq -r '.context_window.total_input_tokens // 0')
-  out_tok=$(printf '%s' "$input" | jq -r '.context_window.total_output_tokens // 0')
+  ctx_used=$(printf '%s' "$input" | jq -r '.context_window.used_percentage // empty' 2>/dev/null)
+  in_tok=$(printf '%s' "$input" | jq -r '.context_window.total_input_tokens // 0' 2>/dev/null)
+  out_tok=$(printf '%s' "$input" | jq -r '.context_window.total_output_tokens // 0' 2>/dev/null)
   tokens=$(( in_tok + out_tok ))
   ctx_str=""
   if [ -n "$ctx_used" ] || [ "$tokens" -gt 0 ]; then
@@ -208,12 +212,12 @@ render() {
 
   # --- 5h / 7d (pace by projection) ---
   local five_used five_resets five_str seven_used seven_resets seven_str
-  five_used=$(printf '%s' "$input" | jq -r '.rate_limits.five_hour.used_percentage // empty')
-  five_resets=$(printf '%s' "$input" | jq -r '.rate_limits.five_hour.resets_at // empty')
+  five_used=$(printf '%s' "$input" | jq -r '.rate_limits.five_hour.used_percentage // empty' 2>/dev/null)
+  five_resets=$(printf '%s' "$input" | jq -r '.rate_limits.five_hour.resets_at // empty' 2>/dev/null)
   five_str=$(render_window "5h" "$five_used" "$five_resets" 18000)
 
-  seven_used=$(printf '%s' "$input" | jq -r '.rate_limits.seven_day.used_percentage // empty')
-  seven_resets=$(printf '%s' "$input" | jq -r '.rate_limits.seven_day.resets_at // empty')
+  seven_used=$(printf '%s' "$input" | jq -r '.rate_limits.seven_day.used_percentage // empty' 2>/dev/null)
+  seven_resets=$(printf '%s' "$input" | jq -r '.rate_limits.seven_day.resets_at // empty' 2>/dev/null)
   seven_str=$(render_window "7d" "$seven_used" "$seven_resets" 604800)
 
   # --- assemble ---
@@ -244,6 +248,12 @@ cmd_install() {
   settings="$dir/settings.json"
   ts=$(date +%Y%m%d-%H%M%S)
 
+  # fail fast (before touching anything) if an existing settings.json is broken
+  if [ -f "$settings" ] && ! jq empty "$settings" 2>/dev/null; then
+    printf 'error: %s is not valid JSON; fix or remove it before installing\n' "$settings" >&2
+    exit 1
+  fi
+
   mkdir -p "$dir"
 
   self=$(self_path)
@@ -254,9 +264,12 @@ cmd_install() {
 
   [ -f "$settings" ] || printf '{}\n' > "$settings"
   cp "$settings" "$settings.bak.$ts"
-  tmp=$(mktemp)
-  jq --arg cmd "$dest" '.statusLine = {type:"command", command:$cmd}' "$settings" > "$tmp"
-  mv "$tmp" "$settings"
+  tmp=$(mktemp "${TMPDIR:-/tmp}/claude-statusline.XXXXXX")   # explicit template: BSD/macOS mktemp needs one
+  if jq --arg cmd "$dest" '.statusLine = {type:"command", command:$cmd}' "$settings" > "$tmp"; then
+    mv "$tmp" "$settings"
+  else
+    rm -f "$tmp"; printf 'error: failed to update %s\n' "$settings" >&2; exit 1
+  fi
 
   printf 'claude-statusline %s installed.\n' "$VERSION"
   printf '  script:   %s\n' "$dest"
@@ -277,11 +290,18 @@ cmd_uninstall() {
   ts=$(date +%Y%m%d-%H%M%S)
 
   if [ -f "$settings" ]; then
-    cp "$settings" "$settings.bak.$ts"
-    tmp=$(mktemp)
-    jq 'del(.statusLine)' "$settings" > "$tmp"
-    mv "$tmp" "$settings"
-    printf 'removed statusLine from %s  (backup: %s)\n' "$settings" "$settings.bak.$ts"
+    if jq empty "$settings" 2>/dev/null; then
+      cp "$settings" "$settings.bak.$ts"
+      tmp=$(mktemp "${TMPDIR:-/tmp}/claude-statusline.XXXXXX")   # explicit template: BSD/macOS mktemp needs one
+      if jq 'del(.statusLine)' "$settings" > "$tmp"; then
+        mv "$tmp" "$settings"
+        printf 'removed statusLine from %s  (backup: %s)\n' "$settings" "$settings.bak.$ts"
+      else
+        rm -f "$tmp"; printf 'error: failed to update %s\n' "$settings" >&2; exit 1
+      fi
+    else
+      printf 'warning: %s is not valid JSON; leaving it untouched\n' "$settings" >&2
+    fi
   fi
   if [ -f "$dest" ]; then
     rm -f "$dest"
