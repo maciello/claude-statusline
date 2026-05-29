@@ -5,7 +5,7 @@ A budget & pace-aware [status line](https://code.claude.com/docs/en/statusline) 
 renders the line **and** installs/removes itself.
 
 ```
-the-harvester-v3 |  main | Opus 4.8 | ctx:35% 70k | 5h:45% █▄█ -10% | 7d:62% █▆█ +18% | $0.42
+the-harvester-v3 |  feat/pace | Opus 4.8 | ctx:35% 70k | 5h:45% █▄█ -10% | 7d:62% █▆█ +18% | $0.42
 ```
 
 *(colors don't show in markdown — see what each field means below)*
@@ -19,7 +19,7 @@ without making you parse clock digits or do mental math.
 | Field | Meaning |
 |---|---|
 | `the-harvester-v3/src/...` | repo root + subpath (just the project, not the whole `$HOME` path) |
-| ` main` | git branch — **green** glyph on `main`/`master`, **orange** glyph + name on any other branch (so worktrees/feature branches stand out); in a detached HEAD it shows the orange glyph + the short commit hash |
+| ` feat/pace` | git branch — on `main`/`master` just a **green** glyph (no name); on any other branch the **orange** glyph **+ branch name** (shown above, so worktrees/feature branches stand out); in a detached HEAD the orange glyph + the short commit hash |
 | `Opus 4.8` | model, colored by family — **Opus** purple, **Sonnet** cyan, **Haiku** green |
 | `ctx:35% 70k` | context **used** %, and the live token count |
 | `5h:45% █▄█ -10%` | 5-hour rate-limit window |
@@ -73,7 +73,7 @@ prettiest result use a **UTF-8 locale** (`LC_CTYPE`, for the gauge blocks) and a
 **Nerd/Powerline font** (for the ` ` branch glyph — otherwise it renders as a box).
 
 ```bash
-git clone https://github.com/<you>/claude-statusline.git
+git clone https://github.com/maciello/claude-statusline.git
 cd claude-statusline
 ./claude-statusline.sh install
 ```
@@ -81,7 +81,7 @@ cd claude-statusline
 …or just grab the single file:
 
 ```bash
-curl -O https://raw.githubusercontent.com/<you>/claude-statusline/main/claude-statusline.sh
+curl -O https://raw.githubusercontent.com/maciello/claude-statusline/main/claude-statusline.sh
 chmod +x claude-statusline.sh
 ./claude-statusline.sh install
 ```

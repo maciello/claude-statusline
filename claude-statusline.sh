@@ -112,14 +112,19 @@ render_window() {
   case "$cls" in
     none)    gauge=$(build_gauge none "$level"); printf "%s:%s%% %s" "$label" "$used_fmt" "$gauge" ;;
     grey)    gauge=$(build_gauge grey "$level"); printf "%s:%s%% %s %s" "$label" "$used_fmt" "$gauge" "$dev" ;;
-    rainbow) local p1="${label}:${used_fmt}% " cen="${VBLOCKS[$level]}"
-             printf "%s%s█%s%s█%s%s" \
+    rainbow) local p1="${label}:${used_fmt}% " cen="${VBLOCKS[$level]}" cc
+             # p1 and dev are ASCII (safe to slice per-byte); the center block is
+             # multibyte, so color it as ONE unit rather than slicing it through
+             # rainbow_text — that keeps the rainbow path correct even under a
+             # C/POSIX LC_CTYPE (where ${text:i:1} would split the glyph's bytes).
+             cc=${RAINBOW[$(( (${#p1} + 1) % ${#RAINBOW[@]} ))]}
+             printf '%s%s█\033[38;5;%sm%s%s█%s%s' \
                "$(rainbow_text "$p1" 0)" \
                "$BAR_EDGE" \
-               "$(rainbow_text "$cen" $(( ${#p1} + 1 )) )" \
+               "$cc" "$cen" \
                "$BAR_EDGE" \
                "$RST" \
-               "$(rainbow_text " ${dev}" $(( ${#p1} + ${#cen} + 2 )) )" ;;
+               "$(rainbow_text " ${dev}" $(( ${#p1} + 3 )) )" ;;
     red)     gauge=$(build_gauge red    "$level"); printf "%s:%s%s%%%s %s %s%s%s" "$label" "$RED"    "$used_fmt" "$RST" "$gauge" "$RED"    "$dev" "$RST" ;;
     orange)  gauge=$(build_gauge orange "$level"); printf "%s:%s%s%%%s %s %s%s%s" "$label" "$ORANGE" "$used_fmt" "$RST" "$gauge" "$ORANGE" "$dev" "$RST" ;;
     grn)     gauge=$(build_gauge grn    "$level"); printf "%s:%s%s%%%s %s %s%s%s" "$label" "$GRN"    "$used_fmt" "$RST" "$gauge" "$GRN"    "$dev" "$RST" ;;
@@ -194,6 +199,14 @@ render() {
   ctx_used=$(printf '%s' "$input" | jq -r '.context_window.used_percentage // empty' 2>/dev/null)
   in_tok=$(printf '%s' "$input" | jq -r '.context_window.total_input_tokens // 0' 2>/dev/null)
   out_tok=$(printf '%s' "$input" | jq -r '.context_window.total_output_tokens // 0' 2>/dev/null)
+  # Sanitize JSON-derived numerics before they reach arithmetic / printf: only
+  # accept the shapes we expect (integers for tokens, a decimal for the percent).
+  # Token counts feed (( )), so a non-integer there is both a crash and a code-
+  # injection primitive — reject anything that isn't pure digits. Defensive: the
+  # values come from Claude Code and are normally clean, but this is a public tool.
+  case "$in_tok"   in (''|*[!0-9]*)  in_tok=0 ;;  esac
+  case "$out_tok"  in (''|*[!0-9]*)  out_tok=0 ;; esac
+  case "$ctx_used" in (*[!0-9.]*)    ctx_used="" ;; esac
   tokens=$(( in_tok + out_tok ))
   ctx_str=""
   if [ -n "$ctx_used" ] || [ "$tokens" -gt 0 ]; then
@@ -265,8 +278,9 @@ cmd_install() {
   [ -f "$settings" ] || printf '{}\n' > "$settings"
   cp "$settings" "$settings.bak.$ts"
   tmp=$(mktemp "${TMPDIR:-/tmp}/claude-statusline.XXXXXX")   # explicit template: BSD/macOS mktemp needs one
-  if jq --arg cmd "$dest" '.statusLine = {type:"command", command:$cmd}' "$settings" > "$tmp"; then
-    mv "$tmp" "$settings"
+  if jq --arg cmd "$dest" '.statusLine = {type:"command", command:$cmd}' "$settings" > "$tmp" \
+       && mv "$tmp" "$settings"; then
+    :
   else
     rm -f "$tmp"; printf 'error: failed to update %s\n' "$settings" >&2; exit 1
   fi
@@ -293,8 +307,7 @@ cmd_uninstall() {
     if jq empty "$settings" 2>/dev/null; then
       cp "$settings" "$settings.bak.$ts"
       tmp=$(mktemp "${TMPDIR:-/tmp}/claude-statusline.XXXXXX")   # explicit template: BSD/macOS mktemp needs one
-      if jq 'del(.statusLine)' "$settings" > "$tmp"; then
-        mv "$tmp" "$settings"
+      if jq 'del(.statusLine)' "$settings" > "$tmp" && mv "$tmp" "$settings"; then
         printf 'removed statusLine from %s  (backup: %s)\n' "$settings" "$settings.bak.$ts"
       else
         rm -f "$tmp"; printf 'error: failed to update %s\n' "$settings" >&2; exit 1
