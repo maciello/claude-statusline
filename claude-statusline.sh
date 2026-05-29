@@ -15,13 +15,20 @@
 #   - 5h / 7d show a vertical gauge that fills as the window elapses, plus the
 #     pace deviation: "+12%" = projected 12% OVER the cap, "-65%" = 65% under.
 #     Color: >=+30 red | +10..30 orange | +-10 none | -10..-60 green | <=-60 rainbow
+#   - $cost is Claude's authoritative session cost (matches /cost). If python3 +
+#     the optional session_spend.py helper are present, it ADDS the cost of this
+#     session's subagents/workflow subsessions and shows "$total (+$sub sub)".
+#     Toggle with CLAUDE_STATUSLINE_SUBAGENT_COST (default on). Any failure falls
+#     back to the plain session cost.
 #
 # Requirements: bash, jq, awk, coreutils `date`/`mktemp`. A Nerd/Powerline font
 # for the branch glyph, and a UTF-8 locale (LC_CTYPE) for the gauge blocks.
-# git is optional (degrades gracefully).
+# git is optional (degrades gracefully). python3 + session_spend.py are OPTIONAL
+# (only for the subsession cost add-on; without them the cost field is unchanged).
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 INSTALL_NAME="statusline-command.sh"
+HELPER_NAME="session_spend.py"   # optional subsession-cost helper (shipped alongside)
 
 # ----------------------------------------------------------------------------
 # small helpers
@@ -38,6 +45,62 @@ need() {
 self_path() {
   local src="${BASH_SOURCE[0]}"
   cd "$(dirname "$src")" >/dev/null 2>&1 && printf '%s/%s' "$(pwd)" "$(basename "$src")"
+}
+
+# subsession_cost — price this session's subagents subtree (subagents + workflow
+# agents) via the OPTIONAL session_spend.py helper. Echoes a positive USD number
+# (e.g. "0.4231") on success, or NOTHING on any failure so the caller falls back
+# to the plain .cost.total_cost_usd. Never aborts, never writes to stdout itself
+# beyond the single number (the helper's own stderr/diagnostics are discarded).
+#
+# Toggle with CLAUDE_STATUSLINE_SUBAGENT_COST (default on; set 0/false/off/no to
+# disable). Anchors on .transcript_path; if absent it reconstructs the project
+# dir from .cwd ('/'->'-', leading '-') and the session id from .session_id.
+subsession_cost() {
+  local input="$1"
+
+  # feature toggle (default ON). lowercase via tr for bash 3.2 safety.
+  local flag flag_lc
+  flag="${CLAUDE_STATUSLINE_SUBAGENT_COST:-1}"
+  flag_lc=$(printf '%s' "$flag" | tr '[:upper:]' '[:lower:]')
+  case "$flag_lc" in
+    0|false|off|no|"") return 0 ;;   # disabled -> emit nothing -> caller falls back
+  esac
+
+  command -v python3 >/dev/null 2>&1 || return 0   # optional dep absent -> fall back
+
+  # locate the helper next to the running script (works installed or in-repo)
+  local self helper
+  self=$(self_path)
+  helper="$(dirname "$self")/session_spend.py"
+  [ -f "$helper" ] || return 0
+
+  # anchor on transcript_path; else reconstruct from cwd + session_id
+  local transcript project_dir session_id cwd out
+  transcript=$(printf '%s' "$input" | jq -r '.transcript_path // empty' 2>/dev/null)
+
+  if [ -n "$transcript" ]; then
+    out=$(python3 "$helper" --transcript "$transcript" 2>/dev/null) || return 0
+  else
+    session_id=$(printf '%s' "$input" | jq -r '.session_id // empty' 2>/dev/null)
+    cwd=$(printf '%s' "$input" | jq -r '.cwd // .workspace.current_dir // empty' 2>/dev/null)
+    [ -n "$session_id" ] || return 0
+    [ -n "$cwd" ] || return 0
+    # Claude Code's project dir = "-" + cwd with every "/" replaced by "-",
+    # under <config>/projects/. e.g. /home/u/p -> -home-u-p
+    local enc proj_root
+    enc=$(printf '%s' "$cwd" | tr '/' '-')
+    proj_root="$(config_dir)/projects/${enc}"
+    out=$(python3 "$helper" --project-dir "$proj_root" --session-id "$session_id" 2>/dev/null) || return 0
+  fi
+
+  # accept only a clean non-negative decimal; reject anything else (fall back)
+  case "$out" in
+    ''|*[!0-9.]*) return 0 ;;
+  esac
+  # require > 0 so a $0 subtree shows the plain base cost (no "+$0.00 sub" noise)
+  awk -v v="$out" 'BEGIN { exit !(v + 0 > 0) }' || return 0
+  printf '%s' "$out"
 }
 
 # ----------------------------------------------------------------------------
@@ -133,8 +196,11 @@ render_window() {
 
 render() {
   # Force C numeric locale so awk and printf agree on '.' as the decimal
-  # separator (some locales use ',' which breaks printf %f).
-  export LC_NUMERIC=C
+  # separator (some locales use ',' which breaks printf %f). POSIX has LC_ALL
+  # OVERRIDE LC_NUMERIC, so exporting only LC_NUMERIC=C leaves a comma-locale
+  # LC_ALL (e.g. de_DE.utf8) in force — bash printf then rejects "24.7383" as an
+  # invalid number and emits a comma. Pin LC_ALL=C too so '.' always wins.
+  export LC_ALL=C LC_NUMERIC=C
   need jq
   need awk
 
@@ -186,10 +252,24 @@ render() {
   fi
 
   # --- session cost (always gold) ---
-  local cost cost_str
+  # Base = Claude's authoritative .cost.total_cost_usd (matches /cost). If the
+  # optional subsession feature is on and the helper prices this session's
+  # subagents subtree, we ADD that and show a combined "$base+$sub" total.
+  # Any failure (no python3, no helper, no transcript, helper error / non-numeric)
+  # falls back to the base cost exactly as before — never abort, never pollute stdout.
+  local cost cost_str sub_cost combined
   cost=$(printf '%s' "$input" | jq -r '.cost.total_cost_usd // empty' 2>/dev/null)
   cost_str=""
-  [ -n "$cost" ] && cost_str="${YLW}$(printf '$%.2f' "$cost")${RST}"
+  if [ -n "$cost" ]; then
+    sub_cost=$(subsession_cost "$input")   # "" unless feature on AND helper gave a number > 0
+    if [ -n "$sub_cost" ]; then
+      # combine in awk (LC_NUMERIC=C is exported above so '.' is the separator)
+      combined=$(awk -v a="$cost" -v b="$sub_cost" 'BEGIN { printf "%.2f", a + b }')
+      cost_str="${YLW}$(printf '$%s' "$combined") ${BAR_EDGE}(+\$$(printf '%.2f' "$sub_cost") sub)${RST}"
+    else
+      cost_str="${YLW}$(printf '$%.2f' "$cost")${RST}"
+    fi
+  fi
 
   # --- context USED % + token count ---
   # Color by the worse of percent-used and absolute tokens: a fat context
@@ -275,6 +355,18 @@ cmd_install() {
   fi
   chmod +x "$dest"
 
+  # Optional: ship the subsession-cost helper alongside the script so the
+  # installed status line can find it (render() looks for it next to itself).
+  # Best-effort — the feature degrades gracefully if it's absent, so a missing
+  # source helper must not fail the install.
+  local self_dir helper_src helper_dest
+  self_dir=$(dirname "$self")
+  helper_src="$self_dir/$HELPER_NAME"
+  helper_dest="$dir/$HELPER_NAME"
+  if [ -f "$helper_src" ] && [ "$helper_src" != "$helper_dest" ]; then
+    cp "$helper_src" "$helper_dest" && chmod +x "$helper_dest" || true
+  fi
+
   [ -f "$settings" ] || printf '{}\n' > "$settings"
   cp "$settings" "$settings.bak.$ts"
   tmp=$(mktemp "${TMPDIR:-/tmp}/claude-statusline.XXXXXX")   # explicit template: BSD/macOS mktemp needs one
@@ -292,14 +384,21 @@ cmd_install() {
   printf '\nNotes:\n'
   printf '  - needs a UTF-8 locale for the gauge blocks, and a Nerd/Powerline\n'
   printf '    font for the  branch glyph (otherwise it shows a box).\n'
+  if [ -f "$helper_dest" ]; then
+    printf '  - subsession cost on (helper: %s); disable with\n' "$helper_dest"
+    printf '    CLAUDE_STATUSLINE_SUBAGENT_COST=0. Needs python3 on PATH.\n'
+  else
+    printf '  - subsession cost off (no %s found next to the script).\n' "$HELPER_NAME"
+  fi
 }
 
 cmd_uninstall() {
   set -euo pipefail
   need jq
-  local dir dest settings ts tmp
+  local dir dest helper_dest settings ts tmp
   dir=$(config_dir)
   dest="$dir/$INSTALL_NAME"
+  helper_dest="$dir/$HELPER_NAME"
   settings="$dir/settings.json"
   ts=$(date +%Y%m%d-%H%M%S)
 
@@ -319,6 +418,10 @@ cmd_uninstall() {
   if [ -f "$dest" ]; then
     rm -f "$dest"
     printf 'removed %s\n' "$dest"
+  fi
+  if [ -f "$helper_dest" ]; then
+    rm -f "$helper_dest"
+    printf 'removed %s\n' "$helper_dest"
   fi
   printf 'claude-statusline uninstalled.\n'
 }

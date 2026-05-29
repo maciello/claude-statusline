@@ -1,2 +1,6 @@
 # settings backups created by install/uninstall
 *.bak.*
+
+# python bytecode cache (session_spend.py is a plain script; never commit this)
+__pycache__/
+*.pyc
